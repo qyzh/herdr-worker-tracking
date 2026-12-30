@@ -1,0 +1,13 @@
+{
+  "name": "herdr-worker-tracking",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Herdr plugin tracking worker agents: status, activity, history, and token usage graphs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test tests/"
+  }
+}

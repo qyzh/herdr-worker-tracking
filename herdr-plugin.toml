@@ -1,0 +1,41 @@
+id = "herdr-worker-tracking"
+name = "Worker Tracking"
+version = "0.2.0"
+min_herdr_version = "0.9.0"
+description = "Tracks worker agents in a Herdr session: live status, activity, state history, and token usage graphs"
+platforms = ["linux", "macos"]
+
+[[startup]]
+command = ["node", "src/launcher.js", "start"]
+
+[[actions]]
+id = "open"
+title = "Open worker tracker dashboard"
+contexts = ["global"]
+command = ["node", "src/open.js"]
+
+[[actions]]
+id = "status"
+title = "Worker tracking status"
+contexts = ["global"]
+command = ["node", "src/status.js"]
+
+[[actions]]
+id = "graph"
+title = "Worker token usage graph"
+contexts = ["global"]
+command = ["node", "src/status.js", "--graph"]
+
+[[actions]]
+id = "stop"
+title = "Stop worker tracker daemon"
+contexts = ["global"]
+command = ["node", "src/stop.js"]
+
+[[panes]]
+id = "dashboard"
+title = "Worker Tracking"
+placement = "popup"
+width = "80%"
+height = "70%"
+command = ["node", "src/dashboard.js"]
