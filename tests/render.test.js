@@ -1,4 +1,5 @@
 import test from "node:test";
+import { stripVTControlCharacters as plain } from "node:util";
 import assert from "node:assert/strict";
 import {
   clip,
@@ -64,7 +65,7 @@ test("renderScreen contains worker name, status counts, and metadata", () => {
     error: null,
     color: false,
   });
-  assert.match(out, /worker tracking · 3 workers · working 1 · blocked 1 · done 1/);
+  assert.match(out, /WORKER TRACKING +3 workers.*\n■ blocked 1 +● working 1 +✓ done 1/);
   assert.match(out, /worker-alpha/);
   assert.match(out, /pending question/);
   assert.match(out, /worker-gamma/);
@@ -93,7 +94,7 @@ test("renderScreen shows empty state", () => {
     now: 1000,
     color: false,
   });
-  assert.match(out, /worker tracking · 0 workers · working 0 · blocked 0 · done 0/);
+  assert.match(out, /WORKER TRACKING +0 workers.*\n■ blocked 0 +● working 0 +✓ done 0/);
   assert.match(out, /No agents in this Herdr session\./);
 });
 
@@ -119,7 +120,7 @@ test("selected marker follows selection", () => {
   const second = renderScreen({ ...base, selected: 1 });
   const third = renderScreen({ ...base, selected: 2 });
 
-  const rowLines = (s) => s.split("\n").filter((l) => /^[▸ ]/.test(l));
+  const rowLines = (s) => s.split("\n").filter((l) => /^[▸ ] [■●✓○?]/.test(l));
   const marked = (s) =>
     rowLines(s)
       .map((l, i) => (l.startsWith("▸") ? i : -1))
@@ -145,7 +146,7 @@ test("selection clamps to available rows", () => {
     now: 5000,
     color: false,
   });
-  const rows = out.split("\n").filter((l) => /^[▸ ]/.test(l));
+  const rows = out.split("\n").filter((l) => /^[▸ ] [■●✓○?]/.test(l));
   assert.ok(rows[rows.length - 1].startsWith("▸"));
 });
 
@@ -208,7 +209,8 @@ test("color output wraps with ANSI escapes when color=true", () => {
     now: 5000,
     color: true,
   });
-  assert.match(out, /\x1b\[/);
+  if (process.env.NO_COLOR === undefined) assert.match(out, /\x1b\[/);
+  else assert.equal(out, plain(out));
 });
 
 test("formatTokens formats k/M/B with one decimal", () => {
@@ -273,13 +275,13 @@ test("renderScreen shows activity, usage tokens, and header totals", () => {
     now: 5000,
     color: false,
   });
-  assert.match(out, /^worker tracking · 3 workers · working 1 · blocked 1 · done 1 · fresh 2\.5k · cache 10\.5k/);
+  assert.match(out, /^WORKER TRACKING +3 workers +fresh 2\.5k +cache 10\.5k/);
   assert.match(out, /fix login bug/);
   assert.match(out, /needs approval/);
   assert.match(out, /2\.5k/);
   assert.match(out, /g graph/);
   // sorted first row is blocked ("needs approval")
-  const lines = out.split("\n").filter((l) => /^[▸ ]/.test(l));
+  const lines = out.split("\n").filter((l) => /^[▸ ] [■●✓○?]/.test(l));
   assert.match(lines[0], /needs approval/);
   assert.match(lines[1], /fix login bug/);
 });
@@ -450,11 +452,11 @@ test("renderGraphScreen shows composition, breakdown, legend, detail, burn rates
     color: false,
   });
   const lines = out.split("\n");
-  assert.match(lines[0], /^token usage · generated \d\d:\d\d:\d\d · fresh 6\.0k · cache 2\.5k · cost \$0\.42/);
+  assert.match(lines[0], /^TOKEN USAGE +3 workers +fresh 6\.0k +cache 2\.5k +cost \$0\.42 +\d\d:\d\d:\d\d/);
   // Breakdown totals across usageByKey.
-  assert.match(out, /fresh 5\.0k in \+ 1\.0k out · cache 2\.5k read \+ 0 write · 2\/3 workers with usage/);
+  assert.match(out, /█ input 5\.0k +▓ output 1\.0k +▒ cache read 2\.5k +░ cache write 0 +2\/3 workers with usage/);
   // Legend
-  assert.match(out, /bar █ input ▓ output ▒ cache read ░ cache write · scale = largest total/);
+  assert.match(out, /MAX 7\.0k/);
   // Worker rows include workspace and composition segments.
   assert.match(out, /build graph/);
   assert.match(out, /gpt-6/);
@@ -463,17 +465,17 @@ test("renderGraphScreen shows composition, breakdown, legend, detail, burn rates
   assert.match(out, /[█▓▒░]/);
   assert.match(out, /\$0\.42/);
   // Blocked row has no agent_session -> explicit session ref reason.
-  assert.match(out, /no session ref \(agent does not report one\)/);
+  assert.match(out, /pending question .*no session ref/);
   // Selected row (index 1 = worker-alpha) has cursor and detail percentages.
-  const body = lines.filter((l) => /^[▸ ]/.test(l));
+  const body = lines.filter((l) => /^[▸ ] [■●✓○?]/.test(l));
   assert.ok(body[1].startsWith("▸"), "selected row has cursor");
-  assert.match(out, /▸ detail worker-alpha · gpt-6 · in 4\.0k · out 1\.0k · cache read 2\.0k · write 0 · cost \$0\.42 · 83% fresh · 80% cache/);
+  assert.match(out, /Detail +worker-alpha +gpt-6 +cost \$0\.42\nin 4\.0k +out 1\.0k +read 2\.0k +write 0 +83% fresh +80% cache/);
   // Per-minute burn lines with peak/avg and sparklines.
-  assert.match(out, /fresh\/min peak 12\.0k\/m │ [▁▂▃▄▅▆▇█]{3} │ avg 4\.8k\/m/);
-  assert.match(out, /cache\/min peak 720\.0k\/m │ [▁▂▃▄▅▆▇█]{3} │ avg 248\.0k\/m/);
-  assert.match(out, /output\/min peak 1\.2k\/m/);
+  assert.match(out, /fresh\/min +[▁▂▃▄▅▆▇█]{3} +peak +12\.0k +avg +4\.8k/);
+  assert.match(out, /cache\/min +[▁▂▃▄▅▆▇█]{3} +peak +720\.0k +avg +248\.0k/);
+  assert.match(out, /output\/min +[▁▂▃▄▅▆▇█]{3} +peak +1\.2k +avg +480/);
   // Axis with clock time, span, sample count.
-  assert.match(out, /\d\d:\d\d ─+ \d\d:\d\d \(10s\) · 3 samples/);
+  assert.match(out, /BURN +10s +\d\d:\d\d +\d\d:\d\d +3 samples/);
   assert.match(out, /g workers/);
   for (const line of lines) {
     assert.ok(Array.from(line).length <= 120, `line exceeds width 120: ${JSON.stringify(line)}`);
@@ -532,8 +534,8 @@ test("renderGraphScreen shows composition, breakdown, legend, detail, burn rates
     color: false,
   });
   assert.match(empty, /collecting usage history\.\.\./);
-  assert.match(empty, /0\/1 workers with usage \(agents report no session ref\)/);
-  assert.match(empty, /detail worker-alpha · no session ref/);
+  assert.match(empty, /0\/1 worker with usage/);
+  assert.match(empty, /Detail +worker-alpha +no session ref/);
 
   // Height limit
   const short = renderGraphScreen({
@@ -614,5 +616,70 @@ test("renderGraphScreen stays within width/height across sizes", () => {
         );
       }
     }
+  }
+});
+
+test("clip measures wide glyphs and preserves whole graphemes", () => {
+  assert.equal(clip("東京駅", 4), "東…");
+  assert.equal(clip("e\u0301abc", 2), "e\u0301…");
+  assert.equal(clip("👩‍💻abcd", 3), "👩‍💻…");
+  assert.equal(clip("a\nb", 3), "a b");
+});
+
+test("both views scroll to selection even with one cell or one line", () => {
+  const many = Array.from({ length: 26 }, (_, i) => ({
+    ...agents[0], pane_id: String(i), name: "worker-" + String(i).padStart(2, "0"),
+  }));
+  for (const render of [renderScreen, renderGraphScreen]) {
+    for (const width of [1, 9, 80, 110, 150]) {
+      for (const height of [1, 2, 4, 7, 11, 24, 40]) {
+        const output = plain(render({ agents: many, selected: 25, width, height, color: true }));
+        const lines = output.split("\n");
+        assert.ok(lines.length <= height);
+        assert.ok(lines.every(l => Array.from(l).length <= width));
+        const current = lines.filter(l => l.startsWith("▸"));
+        assert.equal(current.length, 1);
+        if (width >= 80) assert.match(current[0], /worker-25/);
+      }
+    }
+    const status = render({ agents: many, width: 100, selected: -1,
+      height: many.length + (render === renderScreen ? 3 : 11), color: false });
+    assert.doesNotMatch(status, /▸|quit|\x1b/);
+    for (const agent of many) assert.ok(status.includes(agent.name));
+  }
+});
+
+test("colored segments preserve plain output and long names retain the task id", () => {
+  const previous = process.env.NO_COLOR;
+  const options = {
+    agents: [{ ...agents[0], name: "hpc-herdr-worker-tracking-t-0002" }],
+    usageByKey: { "pane-1|term-1": {
+      input: 1500, output: 1500, cacheRead: 1500, cacheWrite: 1500,
+      total: 6000, fresh: 3000, cost: 12.34, model: "deepseek-v4.1-flash",
+    } },
+    width: 110, height: 24, history: [{ t: 1000, fresh: 10, cache: 20, output: 5 }],
+  };
+  try {
+    delete process.env.NO_COLOR;
+    for (const render of [renderScreen, renderGraphScreen]) {
+      const raw = render({ ...options, color: true });
+      const text = render({ ...options, color: false });
+      assert.equal(plain(raw), text);
+      assert.match(raw, /\x1b\[48;5;/);
+      assert.match(text, /^▸ .*t-0002/m);
+      if (render === renderGraphScreen) {
+        assert.match(text, /Detail .*deepseek-v4.1-flash +cost \$12\.34\n.*100% fresh +100% cache/);
+        const row = raw.split("\n").find(l => plain(l).startsWith("▸"));
+        for (const glyph of "█▓▒░") assert.ok(row.includes(glyph));
+        assert.match(row, /█\x1b\[0m\x1b\[[\d;]+m▓/);
+        assert.match(raw, /38;5;\d+m█ +\x1b/);
+      }
+      process.env.NO_COLOR = "1";
+      assert.equal(render({ ...options, color: true }), text);
+      delete process.env.NO_COLOR;
+    }
+  } finally {
+    if (previous === undefined) delete process.env.NO_COLOR;
+    else process.env.NO_COLOR = previous;
   }
 });

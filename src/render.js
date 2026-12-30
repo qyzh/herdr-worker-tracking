@@ -14,38 +14,85 @@ const GLYPHS = {
   unknown: "?",
 };
 
-const COLORS = {
-  blocked: "\x1b[31m",
-  working: "\x1b[33m",
-  done: "\x1b[32m",
-  idle: "\x1b[2m",
-  unknown: "\x1b[2m",
-  header: "\x1b[1m",
-  selected: "\x1b[1;7m",
-  error: "\x1b[31m",
-  reset: "\x1b[0m",
+const colors = {
+  blocked: 210, working: 221, done: 115, idle: 145, unknown: 145,
+  muted: 246, secondary: 250, rule: 239, title: 159, strong: 255,
+  input: 81, output: 215, cacheRead: 141, cacheWrite: 218, cost: 115,
 };
+
+const segmenter = new Intl.Segmenter("en", { granularity: "grapheme" });
+
+function clean(value) {
+  return String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+}
+
+// Keep combining marks and emoji sequences together. Ambiguous widths use
+// the usual single-cell terminal convention.
+function cellSize(g) {
+  if (/^[\p{Mark}\p{Cf}]+$/u.test(g)) return 0;
+  if (/[\p{Emoji_Presentation}\uFE0F]/u.test(g)) return 2;
+  return /^[\u1100-\u115f\u2329\u232a\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6\u{16fe0}-\u{18dff}\u{1b000}-\u{1b2ff}\u{20000}-\u{3fffd}]/u.test(g) ? 2 : 1;
+}
+
+function cells(value) {
+  const s = clean(value);
+  if (/^[ -~]*$/.test(s)) return s.length;
+  let width = 0;
+  for (const { segment } of segmenter.segment(s)) width += cellSize(segment);
+  return width;
+}
+
+export function clip(value, width) {
+  if (width <= 0) return "";
+  const s = clean(value);
+  if (cells(s) <= width) return s;
+  let result = "";
+  for (const { segment } of segmenter.segment(s)) {
+    width -= cellSize(segment);
+    if (width < 1) break;
+    result += segment;
+  }
+  return result + "…";
+}
+
+function field(value, width, right = false) {
+  const text = clip(value, width);
+  const pad = " ".repeat(Math.max(0, width - cells(text)));
+  return right ? pad + text : text + pad;
+}
+
+// Preserve distinguishing task numbers at the end of long worker names.
+function workerName(name, width) {
+  const s = clean(name);
+  if (cells(s) <= width || width < 10) return field(s, width);
+  const suffix = Array.from(segmenter.segment(s), g => g.segment).slice(-Math.min(6, Math.floor(width / 3))).join("");
+  return field(clip(s, width - cells(suffix)) + suffix, width);
+}
+
+// Fit plain spans before emitting SGR. Each span restores the selected
+// background, including the spaces between columns.
+function lineWriter(width, color) {
+  const enabled = (color === undefined || Boolean(color)) && process.env.NO_COLOR === undefined;
+  return (parts, active = false) => {
+    let left = width;
+    let result = "";
+    for (const part of parts) {
+      if (left <= 0) break;
+      if (left === 1 && active && !result) return "▸";
+      const [value, tone, bold] = Array.isArray(part) ? part : [part];
+      const text = clip(value, left);
+      const size = cells(text);
+      const style = [active && "48;5;236", bold && "1", tone && "38;5;" + colors[tone]]
+        .filter(Boolean).join(";");
+      result += enabled && style ? "\x1b[" + style + "m" + text + "\x1b[0m" : text;
+      left -= size;
+    }
+    return result;
+  };
+}
 
 function normalizeStatus(raw) {
   return STATUSES.includes(raw) ? raw : "unknown";
-}
-
-function chars(str) {
-  return Array.from(String(str ?? ""));
-}
-
-export function clip(str, width) {
-  if (width <= 0) return "";
-  const list = chars(str);
-  if (list.length <= width) return list.join("");
-  if (width === 1) return "…";
-  return `${list.slice(0, width - 1).join("")}…`;
-}
-
-function padEnd(str, width) {
-  const len = chars(str).length;
-  if (len >= width) return clip(str, width);
-  return str + " ".repeat(width - len);
 }
 
 export function formatTokens(n) {
@@ -177,148 +224,6 @@ export function computeTotals(usageByKey = {}) {
     }
   }
   return { fresh, cache, cost: hasCost ? cost : null, count };
-}
-
-export function renderScreen({
-  agents = [],
-  workspaces = [],
-  records = {},
-  usageByKey = {},
-  totals = undefined,
-  selected = 0,
-  width = 80,
-  height = 24,
-  now = Date.now(),
-  error = null,
-  color = undefined,
-} = {}) {
-  const w = Math.max(10, Number.isFinite(width) ? Math.floor(width) : 80);
-  const h = Math.max(1, Number.isFinite(height) ? Math.floor(height) : 24);
-  const useColor =
-    color !== undefined ? Boolean(color) : process.env.NO_COLOR === undefined;
-
-  const paint = (text, code) =>
-    useColor && code ? `${code}${text}${COLORS.reset}` : text;
-
-  const rows = buildWorkerRows({ agents, workspaces, records, usageByKey, now });
-  const counts = countStatuses(agents);
-  const total = agents.filter(Boolean).length;
-  const totalsView = totals ?? computeTotals(usageByKey);
-  const hasUsage =
-    totalsView.count > 0 ||
-    totalsView.fresh > 0 ||
-    totalsView.cache > 0 ||
-    rows.some((r) => r.usage !== null);
-
-  // Selection: negative/null means no cursor (one-shot status output)
-  const showCursor = typeof selected === "number" && selected >= 0;
-  let sel = showCursor ? Math.min(selected, Math.max(0, rows.length - 1)) : -1;
-  if (!showCursor) sel = -1;
-
-  const lines = [];
-
-  // Header
-  let header = `worker tracking · ${total} workers · working ${counts.working} · blocked ${counts.blocked} · done ${counts.done}`;
-  if (hasUsage) {
-    header += ` · fresh ${formatTokens(totalsView.fresh)} · cache ${formatTokens(totalsView.cache)}`;
-  }
-  if (error) {
-    const msg = String(error).split("\n")[0];
-    header += ` · server error: ${msg}`;
-  }
-  const headerLine = clip(header, w);
-  lines.push(paint(headerLine, COLORS.header));
-
-  // Column widths
-  const maxLen = (values, cap) => {
-    const m = values.reduce((acc, v) => Math.max(acc, chars(v).length), 0);
-    return Math.min(m, cap);
-  };
-
-  const agentW = Math.max(3, maxLen(rows.map((r) => r.agent), 10));
-  const wsW = Math.max(3, maxLen(rows.map((r) => r.workspace), 12));
-  const elapsedW = Math.max(3, maxLen(rows.map((r) => r.elapsed), 8));
-  const tokenValues = rows.map((r) => (r.usage ? formatTokens(r.usage.fresh) : "-"));
-  const tokensW = Math.max(2, maxLen(tokenValues, 6));
-  const updatesW = Math.max(2, maxLen(rows.map((r) => `↑${r.updates}`), 5));
-  const fixedBase = 2 + 1 + 1 + 1 + agentW + 1 + wsW + 1 + elapsedW + 1 + tokensW + 1 + updatesW;
-  const maxNameLen = Math.max(3, maxLen(rows.map((r) => r.name), 24));
-  const maxActLen = Math.max(3, maxLen(rows.map((r) => r.activity), 40));
-
-  let avail = w - fixedBase;
-  // Split remaining width between name and activity; guarantee name >= 8 and
-  // activity >= 8 when there is room, otherwise shrink the smaller columns.
-  const minTotal = 3 + 1 + 3; // name + sep + activity
-  if (avail < minTotal) {
-    avail = minTotal;
-  }
-  let nameW = Math.min(maxNameLen, Math.max(3, Math.floor((avail - 1) * 0.45)));
-  if (nameW < 8 && avail - 1 - 8 >= 3) nameW = 8;
-  let activityW = Math.max(3, avail - 1 - nameW);
-  if (activityW > maxActLen && nameW < maxNameLen) {
-    const give = Math.min(maxNameLen - nameW, activityW - maxActLen);
-    nameW += give;
-    activityW -= give;
-  }
-
-  // Ensure the whole line fits; if fixed columns overflow narrow terminals,
-  // clip the final rendered line to width anyway.
-  const bodyHeight = Math.max(0, h - 2);
-  const visibleRows = rows.length === 0 ? 1 : Math.min(rows.length, Math.max(1, bodyHeight));
-
-  // Scroll window keeps selection visible
-  let start = 0;
-  if (rows.length > 0 && bodyHeight > 0 && !showCursor) start = 0;
-  else if (rows.length > 0 && bodyHeight > 0 && sel >= 0) {
-    if (sel >= bodyHeight) start = sel - bodyHeight + 1;
-    if (start > rows.length - visibleRows) start = Math.max(0, rows.length - visibleRows);
-  }
-  const end = Math.min(rows.length, start + visibleRows);
-
-  if (rows.length === 0) {
-    if (bodyHeight > 0) {
-      lines.push(
-        error
-          ? clip("No agents in this Herdr session. (server unreachable)", w)
-          : clip("No agents in this Herdr session.", w)
-      );
-    }
-  } else {
-    for (let i = start; i < end; i++) {
-      const r = rows[i];
-      const cursor = showCursor && i === sel ? "▸ " : "  ";
-      const glyph = GLYPHS[r.status] ?? GLYPHS.unknown;
-      const nameCol = padEnd(clip(r.name, Math.max(1, nameW)), nameW);
-      const agentCol = padEnd(clip(r.agent, agentW), agentW);
-      const actCol = padEnd(clip(r.activity, Math.max(1, activityW)), activityW);
-      const wsCol = padEnd(clip(r.workspace, wsW), wsW);
-      const elapsedCol = padEnd(clip(r.elapsed, elapsedW), elapsedW);
-      const tokStr = r.usage ? formatTokens(r.usage.fresh) : "-";
-      const tokensCol = padEnd(clip(tokStr, tokensW), tokensW);
-      const updatesCol = padEnd(clip(`↑${r.updates}`, updatesW), updatesW);
-      let line = `${cursor}${glyph} ${nameCol} ${agentCol} ${actCol} ${wsCol} ${elapsedCol} ${tokensCol} ${updatesCol}`;
-      line = clip(line, w);
-      if (showCursor && i === sel) line = paint(line, COLORS.selected);
-      else line = paint(line, COLORS[r.status]);
-      lines.push(line);
-    }
-  }
-
-  // Footer hint (only when height allows)
-  if (h >= 3) {
-    lines.push(
-      paint(
-        clip(
-          "↑/k up · ↓/j down · enter focus · g graph · r refresh · q quit",
-          w
-        ),
-        COLORS.idle
-      )
-    );
-  }
-
-  // Clip to terminal height
-  return lines.slice(0, h).join("\n");
 }
 
 function formatClock(t) {
@@ -464,15 +369,10 @@ export function renderCompositionBar(usage, maxTotal, width) {
     bar += COMPOSITION_CHARS[parts[i][0]].repeat(counts[i]);
   }
   // Rounding can drift by one; trim or pad to exact filled length.
-  const barLen = chars(bar).length;
-  if (barLen > filled) bar = chars(bar).slice(0, filled).join("");
+  const barLen = Array.from(bar).length;
+  if (barLen > filled) bar = Array.from(bar).slice(0, filled).join("");
   else if (barLen < filled) bar += "·".repeat(filled - barLen);
   return `${bar}${"·".repeat(Math.max(0, w - filled))}`;
-}
-
-function formatRate(n) {
-  if (!Number.isFinite(Number(n))) return "-";
-  return `${formatTokens(Math.round(Number(n)))}/m`;
 }
 
 function compactSpan(ms) {
@@ -488,331 +388,204 @@ function compactSpan(ms) {
   return `${days}d${String(hours % 24).padStart(2, "0")}h`;
 }
 
-function rightPad(str, width) {
-  const list = chars(str);
-  if (list.length >= width) return clip(str, width);
-  return " ".repeat(width - list.length) + list.join("");
+const components = Object.keys(COMPOSITION_CHARS);
+const labels = ["input", "output", "cache read", "cache write"];
+const cache = u => (Number(u.cacheRead) || 0) + (Number(u.cacheWrite) || 0);
+const reason = row => row.sessionRef === null ? "no session ref" : "no usage found in store";
+
+function summary(graph, rows, totals, now, w, line, usageByKey) {
+  const title = graph ? "TOKEN USAGE" : "WORKER TRACKING";
+  const first = [[title, "title", true], ["   " + rows.length + (rows.length === 1 ? " worker" : " workers"), "secondary"]];
+  if (graph || totals.count || totals.fresh || totals.cache || rows.some(r => r.usage)) {
+    first.push("   fresh ", [formatTokens(totals.fresh), "input", true],
+      "   cache ", [formatTokens(totals.cache), "cacheRead", true],
+      "   cost ", [formatCost(totals.cost), "cost", true]);
+  }
+  const clock = formatClock(now);
+  const gap = w - cells(clock) - first.reduce((n, v) => n + cells(Array.isArray(v) ? v[0] : v), 0);
+  if (gap >= 2) first.push([" ".repeat(gap) + clock, "muted"]);
+  if (!graph) {
+    const counts = countStatuses(rows.map(r => ({ agent_status: r.status })));
+    return [line(first), line(Object.keys(GLYPHS).flatMap(status => [
+      [GLYPHS[status] + " " + status + " " + counts[status], status], "   ",
+    ]))];
+  }
+  const used = rows.filter(r => r.usage);
+  const usages = Object.values(usageByKey ?? {});
+  const breakdown = components.flatMap((key, i) => {
+    const amount = usages.reduce((n, u) => n + (Number(u?.[key]) || 0), 0);
+    const label = w < 100 ? ["in", "out", "read", "write"][i] : labels[i];
+    return [[COMPOSITION_CHARS[key] + " " + label + " " + formatTokens(amount), key], "   "];
+  });
+  breakdown.push([used.length + "/" + rows.length + (w < 100 ? " tracked" : rows.length === 1 ? " worker with usage" : " workers with usage"), "muted"]);
+  return [line(first), line(breakdown)];
 }
 
-export function renderGraphScreen({
-  agents = [],
-  workspaces = [],
-  records = {},
-  usageByKey = {},
-  history = [],
-  selected = 0,
-  width = 80,
-  height = 24,
-  now = Date.now(),
-  error = null,
-  color = undefined,
-} = {}) {
-  const w = Math.max(10, Number.isFinite(width) ? Math.floor(width) : 80);
-  const h = Math.max(1, Number.isFinite(height) ? Math.floor(height) : 24);
-  const useColor =
-    color !== undefined ? Boolean(color) : process.env.NO_COLOR === undefined;
-  const paint = (text, code) =>
-    useColor && code ? `${code}${text}${COLORS.reset}` : text;
+function table(rows, graph, w, line) {
+  const gap = " ".repeat(w >= (graph ? 120 : 95) ? 2 : 1);
+  const status = !graph && w >= 95;
+  const prefix = status ? 13 : 4;
+  const maxTotal = rows.reduce((m, r) => Math.max(m, Number(r.usage?.total) || 0), 0);
+  const widest = (get, min, max) => Math.min(max, rows.reduce((n, r) => Math.max(n, cells(get(r))), min));
+  const agent = graph ? 0 : widest(r => r.agent, 5, 10);
+  const ws = widest(r => r.workspace, 5, w >= 110 ? 14 : 9);
+  const elapsed = graph ? 0 : widest(r => r.elapsed, 5, 9);
+  const updates = graph ? 0 : widest(r => "↑" + r.updates, 3, 7);
+  const fresh = widest(r => formatTokens(r.usage?.fresh), 6, 9);
+  const cached = graph ? widest(r => r.usage && formatTokens(cache(r.usage)), 6, 9) : 0;
+  const cost = graph ? widest(r => formatCost(r.usage?.cost), 6, 12) : 0;
+  const model = graph && w >= 94 ? widest(r => r.usage?.model || r.agent, 8, w >= 130 ? 22 : 14) : 0;
+  const fixed = [agent, ws, elapsed, updates, fresh, cached, cost, model]
+    .reduce((n, size) => n + (size ? size + gap.length : 0), prefix);
+  const free = w - fixed - gap.length * (graph ? 2 : 1);
+  const bar = graph ? Math.max(8, Math.floor(free * 0.32)) : 0;
+  const name = Math.max(8, Math.min(widest(r => r.name, 14, 44),
+    Math.round((free - bar) * (graph ? 0.55 : 0.60))));
+  const activity = Math.max(4, free - bar - name);
 
-  const rows = buildWorkerRows({ agents, workspaces, records, usageByKey, now });
-  const totals = computeTotals(usageByKey);
-  const showCursor = typeof selected === "number" && selected >= 0;
-  const sel = showCursor ? Math.min(selected, Math.max(0, rows.length - 1)) : -1;
-
-  // Aggregate component totals across usageByKey
-  let totalIn = 0;
-  let totalOut = 0;
-  let totalRead = 0;
-  let totalWrite = 0;
-  for (const usage of Object.values(usageByKey ?? {})) {
-    if (!usage) continue;
-    totalIn += Number(usage.input) || 0;
-    totalOut += Number(usage.output) || 0;
-    totalRead += Number(usage.cacheRead) || 0;
-    totalWrite += Number(usage.cacheWrite) || 0;
-  }
-  const usageRows = rows.filter((r) => r.usage !== null);
-  const totalWorkers = agents.filter(Boolean).length;
-  const hasAnyUsage = rows.some((r) => r.usage !== null);
-  const hasAnyCost = rows.some(
-    (r) => r.usage && typeof r.usage.cost === "number" && Number.isFinite(r.usage.cost)
-  );
-  const maxTotal = rows.reduce(
-    (m, r) => Math.max(m, r.usage ? Number(r.usage.total) || 0 : 0),
-    0
-  );
-
-  // Header (always first)
-  let header = `token usage · generated ${formatClock(now)} · fresh ${formatTokens(totals.fresh)} · cache ${formatTokens(totals.cache)} · cost ${formatCost(totals.cost)}`;
-  if (error) {
-    const msg = String(error).split("\n")[0];
-    header += ` · server error: ${msg}`;
-  }
-
-  // Burn section content (computed before height budgeting so we know its size)
-  const samples = Array.isArray(history) ? history : [];
-  const rates = historyRates(samples);
-  const burnLines = [];
-  let allRatesZero = true;
-  if (samples.length === 0) {
-    burnLines.push(paint(clip("collecting usage history...", w), COLORS.idle));
-  } else {
-    for (const r of rates) {
-      if (r.freshRate > 0 || r.cacheRate > 0 || r.outputRate > 0) {
-        allRatesZero = false;
-        break;
-      }
+  return (r, active = false) => {
+    const spans = r ? [[active ? "▸ " : "  ", "title", true],
+      [field(GLYPHS[r.status] + (status ? " " + r.status : ""), prefix - 2), r.status, true]]
+      : [[field(status ? "  STATUS" : "", prefix), "muted"]];
+    spans.push([r ? workerName(r.name, name) : field("WORKER", name), r ? "strong" : "muted", !!r]);
+    function column(label, value, size, tone, right = false) {
+      if (size) spans.push(gap, [field(r ? value : label, size, right), r ? tone : "muted", !!r && tone === "input"]);
     }
-    const renderRateLine = (label, values) => {
-      const peak = values.length ? Math.max(...values) : 0;
-      const avg = values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0;
-      const prefix = `${label} peak ${formatRate(peak)} │ `;
-      const suffix = ` │ avg ${formatRate(avg)}`;
-      const available = Math.max(8, w - chars(prefix).length - chars(suffix).length);
-      const spark = renderSparkline(values, available);
-      return `${prefix}${spark}${suffix}`;
-    };
-    burnLines.push(clip(renderRateLine("fresh/min", rates.map((r) => r.freshRate)), w));
-    burnLines.push(clip(renderRateLine("cache/min", rates.map((r) => r.cacheRate)), w));
-
-    // Axis line
-    const firstT = Number(rates[0].t);
-    const lastT = Number(rates[rates.length - 1].t);
-    const spanMs = historySpan(samples);
-    const axisStart = formatClockShort(firstT);
-    const axisEnd = formatClockShort(lastT);
-    const endWithSpan = `${axisEnd} (${compactSpan(spanMs)})`;
-    const tailHint = allRatesZero ? " · no burn in window" : "";
-    const sampleHint = ` · ${samples.length} samples`;
-    let axisFixed = `${axisStart} `;
-    let axisRight = ` ${endWithSpan}${tailHint}${sampleHint}`;
-    let ruleLen = w - chars(axisFixed).length - chars(axisRight).length;
-    if (ruleLen < 1) {
-      axisRight = ` ${endWithSpan}${tailHint}`;
-      ruleLen = w - chars(axisFixed).length - chars(axisRight).length;
-    }
-    if (ruleLen < 1) {
-      axisRight = ` ${endWithSpan}`;
-      ruleLen = w - chars(axisFixed).length - chars(axisRight).length;
-    }
-    if (ruleLen < 1) ruleLen = Math.max(0, w - chars(axisFixed).length);
-    burnLines.push(clip(`${axisFixed}${"─".repeat(Math.max(0, ruleLen))}${axisRight}`, w));
-
-    const hasOutput = rates.some((r) => r.outputRate > 0);
-    if (hasOutput) {
-      burnLines.push(clip(renderRateLine("output/min", rates.map((r) => r.outputRate)), w));
-    }
-  }
-
-  // Detail line content
-  let detailRow = null;
-  if (sel >= 0 && rows[sel]) detailRow = rows[sel];
-  else if (usageRows.length > 0) detailRow = usageRows[0];
-  else if (rows.length > 0) detailRow = rows[0];
-  let detailText = null;
-  if (detailRow) {
-    if (detailRow.usage) {
-      const u = detailRow.usage;
-      const fresh = Number(u.fresh) || 0;
-      const cacheRead = Number(u.cacheRead) || 0;
-      const cacheWrite = Number(u.cacheWrite) || 0;
-      const cache = cacheRead + cacheWrite;
-      const freshPct = totals.fresh > 0 ? Math.round((fresh / totals.fresh) * 100) : 0;
-      const cachePct = totals.cache > 0 ? Math.round((cache / totals.cache) * 100) : 0;
-      const costStr =
-        typeof u.cost === "number" && Number.isFinite(u.cost) ? formatCost(u.cost) : "-";
-      detailText = `▸ detail ${detailRow.name} · ${u.model || detailRow.agent || "-"} · in ${formatTokens(u.input)} · out ${formatTokens(u.output)} · cache read ${formatTokens(u.cacheRead)} · write ${formatTokens(u.cacheWrite)} · cost ${costStr} · ${freshPct}% fresh · ${cachePct}% cache`;
+    column("AGENT", r?.agent, agent, "secondary");
+    column("ACTIVITY", r?.activity, activity);
+    column(ws >= 9 ? "WORKSPACE" : "SPACE", r?.workspace, ws, "secondary");
+    column("SINCE", r?.elapsed, elapsed, "secondary", true);
+    const u = r?.usage;
+    if (graph && r && !u) {
+      spans.push(gap, [reason(r), "muted"]);
     } else {
-      const reason = detailRow.sessionRef === null ? "no session ref" : "no usage in store";
-      detailText = `detail ${detailRow.name} · ${reason}`;
-    }
-  }
-
-  // Height budget: header(1) always; reserve footer(1) only when h>=3;
-  // detail(1), legend(1 if usage), burn up to burnLines.length.
-  const footerH = h >= 3 ? 1 : 0;
-  // Breakdown is the second header line when height permits.
-  const hasScreenBody = h - 1 - footerH;
-  const wantBreakdown = hasScreenBody >= 1;
-  let remaining = Math.max(0, h - 1 - footerH - (wantBreakdown ? 1 : 0));
-
-  const wantDetail = detailText !== null && remaining >= 1;
-  const wantLegend = hasAnyUsage && remaining >= 1;
-  // Reserve at least one row for workers when there are rows.
-  const needRows = 1;
-
-  // Decide burn/detail/legend/worker split: workers get priority for at least
-  // `needRows` (or 1 empty message), then burn (up to 4), then detail, legend,
-  // then more worker rows. On small heights drop detail then legend then burn.
-  let burnCount = rows.length === 0 ? Math.min(burnLines.length, 3) : Math.min(burnLines.length, 4);
-  let detailShown = wantDetail;
-  let legendShown = wantLegend;
-
-  // Fixed non-row extras: burn + detail + legend
-  const extrasNeed = () => burnCount + (detailShown ? 1 : 0) + (legendShown ? 1 : 0);
-  while (remaining < needRows + extrasNeed() && (detailShown || legendShown || burnCount > 0)) {
-    if (detailShown) {
-      detailShown = false;
-    } else if (legendShown) {
-      legendShown = false;
-    } else if (burnCount > 0) {
-      burnCount -= 1;
-    }
-  }
-  const workerBodyH = Math.max(0, remaining - extrasNeed());
-
-  // Layout: cursor(2) glyph(1) sp name(W) sp activity(W) sp workspace(W) sp bar(W) sp fresh(7) sp cache(7) [sp cost(7)] sp model
-  const maxLen = (values, cap) => {
-    const m = values.reduce((acc, v) => Math.max(acc, chars(v).length), 0);
-    return Math.min(m, cap);
-  };
-  const nameW = Math.min(
-    16,
-    Math.max(8, maxLen(rows.map((r) => r.name), 16))
-  );
-  const actW = Math.min(22, Math.max(4, maxLen(rows.map((r) => r.activity), 22)));
-  const wsW = Math.min(12, Math.max(3, maxLen(rows.map((r) => r.workspace), 12)));
-  const freshW = 7;
-  const cacheW = 7;
-  const costW = hasAnyCost ? 7 : 0;
-
-  // Fit row columns within total width. Priority: cursor/glyph/name/activity/
-  // workspace and numeric columns stay; bar (10..24) is dropped first when the
-  // terminal is narrow; model gets remaining width (cap 14) and is dropped at
-  // the very end if nothing is left.
-  const fixedWithoutModel =
-    2 + 1 + 1 + nameW + 1 + actW + 1 + wsW + 1 + freshW + 1 + cacheW +
-    (hasAnyCost ? 1 + costW : 0);
-  const minBar = 10;
-  let barW = 0;
-  if (hasAnyUsage) {
-    const availableAfterFixed = w - fixedWithoutModel - 1; // one separating space
-    if (availableAfterFixed >= minBar) {
-      // Model gets up to 14 chars plus a space when room permits; the bar
-      // takes the rest, capped at 24 and floored at 10.
-      barW = Math.min(24, Math.max(minBar, availableAfterFixed - 1 - 14));
-    }
-  }
-  const barSegmentW = barW > 0 ? 1 + barW : 0;
-  let modelW = w - fixedWithoutModel - barSegmentW - 1;
-  if (modelW < 0) modelW = 0;
-  const modelCapW = Math.min(14, modelW);
-
-  // If even without bar/model the fixed columns overflow, shrink activity and
-  // workspace so core columns remain visible, then clip as a final safeguard.
-  let effActW = actW;
-  let effWsW = wsW;
-  const overflow = fixedWithoutModel - w;
-  if (overflow > 0) {
-    const shrinkAct = Math.min(overflow, Math.max(0, effActW - 4));
-    effActW -= shrinkAct;
-    const remain = overflow - shrinkAct;
-    if (remain > 0) effWsW = Math.max(3, effWsW - remain);
-  }
-  const actWidth = effActW;
-  const wsWidth = effWsW;
-
-  const frag = [];
-  frag.push(paint(clip(header, w), COLORS.header));
-
-  // Breakdown line
-  if (wantBreakdown) {
-    let breakdown;
-    if (usageRows.length === 0) {
-      breakdown = `fresh ${formatTokens(totalIn)} in + ${formatTokens(totalOut)} out · cache ${formatTokens(totalRead)} read + ${formatTokens(totalWrite)} write · 0/${totalWorkers} workers with usage (agents report no session ref)`;
-    } else {
-      breakdown = `fresh ${formatTokens(totalIn)} in + ${formatTokens(totalOut)} out · cache ${formatTokens(totalRead)} read + ${formatTokens(totalWrite)} write · ${usageRows.length}/${totalWorkers} workers with usage`;
-    }
-    frag.push(paint(clip(breakdown, w), COLORS.idle));
-  }
-
-  if (legendShown) {
-    frag.push(
-      paint(
-        clip("bar █ input ▓ output ▒ cache read ░ cache write · scale = largest total", w),
-        COLORS.idle
-      )
-    );
-  }
-
-  // Worker rows
-  if (workerBodyH > 0) {
-    if (rows.length === 0) {
-      frag.push(
-        clip(
-          error
-            ? "No agents in this Herdr session. (server unreachable)"
-            : "No agents in this Herdr session.",
-          w
-        )
-      );
-    } else {
-      const visibleRows = Math.min(rows.length, Math.max(1, workerBodyH));
-      let start = 0;
-      if (sel >= 0) {
-        if (sel >= visibleRows) start = sel - visibleRows + 1;
-        if (start > rows.length - visibleRows) start = Math.max(0, rows.length - visibleRows);
-      }
-      const end = Math.min(rows.length, start + visibleRows);
-      for (let i = start; i < end; i++) {
-        const r = rows[i];
-        const cursor = showCursor && i === sel ? "▸ " : "  ";
-        const glyph = GLYPHS[r.status] ?? GLYPHS.unknown;
-        const nameCol = padEnd(clip(r.name, Math.max(1, nameW)), nameW);
-        const actCol = padEnd(clip(r.activity, Math.max(1, actWidth)), actWidth);
-        const wsCol = padEnd(clip(r.workspace, Math.max(1, wsWidth)), wsWidth);
-        let line;
-        if (!r.usage) {
-          const prefix = `${cursor}${glyph} ${nameCol} ${actCol} ${wsCol} `;
-          const reason =
-            r.sessionRef === null
-              ? "no session ref (agent does not report one)"
-              : "no usage found in store";
-          line = `${prefix}${reason}`;
-        } else {
-          const u = r.usage;
-          const model = u.model || r.agent || "-";
-          const freshStr = formatTokens(u.fresh);
-          const cacheStr = formatTokens(
-            (Number(u.cacheRead) || 0) + (Number(u.cacheWrite) || 0)
-          );
-          const costStr =
-            typeof u.cost === "number" && Number.isFinite(u.cost)
-              ? formatCost(u.cost)
-              : "-";
-          let seg = `${cursor}${glyph} ${nameCol} ${actCol} ${wsCol}`;
-          if (barW > 0) {
-            seg += ` ${renderCompositionBar(u, maxTotal, barW)}`;
-          }
-          seg += ` ${rightPad(freshStr, freshW)} ${rightPad(cacheStr, cacheW)}`;
-          if (hasAnyCost) seg += ` ${rightPad(costStr, costW)}`;
-          if (modelCapW > 0) seg += ` ${padEnd(clip(model, modelCapW), modelCapW)}`;
-          line = seg;
+      if (graph && r) {
+        spans.push(gap);
+        const meter = renderCompositionBar(u, maxTotal, bar);
+        for (const run of meter.match(/(.)\1*/gu)) {
+          spans.push([run, components.find(k => COMPOSITION_CHARS[k] === run[0]) || "rule"]);
         }
-        line = clip(line, w);
-        if (showCursor && i === sel) line = paint(line, COLORS.selected);
-        else line = paint(line, COLORS[r.status]);
-        frag.push(line);
+      } else if (graph) {
+        column(bar >= 12 ? "MAX " + formatTokens(maxTotal) : "VS MAX", "", bar);
       }
+      column("FRESH", formatTokens(u?.fresh), fresh, "input", true);
+      column("CACHE", u && formatTokens(cache(u)), cached, "cacheRead", true);
+      column("COST", formatCost(u?.cost), cost, "cost", true);
+      column("MODEL", u?.model || r?.agent, model, "secondary");
+      column("Δ", "↑" + r?.updates, updates, "muted", true);
     }
-  }
+    return line(spans, active);
+  };
+}
 
-  if (detailShown && detailText) {
-    frag.push(paint(clip(detailText, w), COLORS.idle));
-  }
+function details(row, totals, w, line) {
+  if (!row) return [];
+  const u = row.usage;
+  const title = ["Detail  ", "title", true];
+  if (!u) return [line([title, workerName(row.name, Math.min(36, Math.max(8, w - 34))), "  ", reason(row)])];
+  const share = (v, total) => (total ? Math.round(v * 100 / total) : 0) + "%";
+  const cost = "cost " + formatCost(u.cost);
+  const model = u.model || row.agent;
+  const available = Math.max(12, w - 12 - cells(cost));
+  const nameW = Math.min(cells(row.name), Math.max(Math.floor(available / 2), available - cells(model)));
+  return [
+    line([title, [workerName(row.name, nameW), "strong", true], "  ",
+      [field(model, available - nameW), "secondary"], "  ", [cost, "cost", true]]),
+    line([...components.flatMap((key, i) => [
+      [["in", "out", "read", "write"][i] + " " + formatTokens(u[key]), key], "  ",
+    ]), [share(u.fresh, totals.fresh) + " fresh", "input"], "  ",
+      [share(cache(u), totals.cache) + " cache", "cacheRead"]]),
+  ];
+}
 
-  for (let i = 0; i < Math.min(burnCount, burnLines.length); i++) {
-    frag.push(burnLines[i]);
+function burnHistory(history, w, line) {
+  const rates = historyRates(history);
+  if (!rates.length) return [line([["collecting usage history...", "muted"]])];
+  const result = [];
+  const size = Math.max(1, w - 40);
+  const series = [["fresh", "input"], ["cache", "cacheRead"], ["output", "output"]];
+  for (const [key, tone] of series) {
+    const values = rates.map(r => r[key + "Rate"]);
+    const peak = Math.max(...values);
+    const avg = values.reduce((a, b) => a + b, 0) / values.length;
+    // Retain spikes when the window contains more samples than columns.
+    const buckets = Array(Math.min(size, values.length)).fill(0);
+    values.forEach((v, i) => {
+      const bucket = Math.floor(i * buckets.length / values.length);
+      buckets[bucket] = Math.max(buckets[bucket], v);
+    });
+    const spark = renderSparkline(buckets, size);
+    result.push(line([[field(key + "/min", 12), tone], [field(spark, size), tone],
+      ["  peak ", "muted"], [field(formatTokens(peak), 8, true), tone, true],
+      ["  avg ", "muted"], field(formatTokens(avg), 7, true)]));
   }
+  const start = formatClockShort(rates[0].t);
+  const end = formatClockShort(rates.at(-1).t);
+  const quiet = rates.every(r => !r.freshRate && !r.cacheRate && !r.outputRate);
+  const hint = rates.length + " samples" + (quiet ? "  no burn in window" : "");
+  const axisWidth = Math.max(12, Math.min(size, w - 14 - hint.length));
+  const axis = start + " ".repeat(Math.max(2, Math.min(rates.length, axisWidth) - 10)) + end;
+  result.push(line([["BURN  " + field(compactSpan(historySpan(history)), 6) +
+    field(axis, axisWidth) + "  " + hint, "muted"]]));
+  return result;
+}
 
-  if (footerH > 0) {
-    frag.push(
-      paint(clip("↑/k up · ↓/j down · enter focus · g workers · q quit", w), COLORS.idle)
-    );
+function screen({
+  agents = [], workspaces, records, usageByKey = {}, totals,
+  history, selected = 0, width = 80, height = 24, now = Date.now(), error, color,
+}, graph) {
+  const w = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : 80;
+  const h = Number.isFinite(height) ? Math.max(0, Math.floor(height)) : 24;
+  if (!w || !h) return "";
+  const line = lineWriter(w, color);
+  const rows = buildWorkerRows({ agents, workspaces, records, usageByKey, now });
+  const sel = typeof selected === "number" && selected >= 0
+    ? Math.min(Math.floor(selected), rows.length - 1) : -1;
+  const renderRow = table(rows, graph, w, line);
+  totals ??= computeTotals(usageByKey);
+  const head = summary(graph, rows, totals, now, w, line, usageByKey);
+  if (error) head.unshift(line([["server error: " + String(error).split("\n")[0], "blocked", true]]));
+  const detail = graph ? details(rows[sel] ?? rows.find(r => r.usage) ?? rows[0], totals, w, line) : [];
+  const burn = graph ? burnHistory(history, w, line) : [];
+  const footer = line([["↑/k ↓/j", "title"], " move   ", ["enter", "title"], " focus   ",
+    ["g", "title"], graph ? " workers   " : " graph   ", ["r", "title"], " refresh   ", ["q", "title"], " quit"]);
+  // Reserve the selected worker first. One-shot output has no navigation.
+  let space = h - 1;
+  function reserve(lines) {
+    if (lines.length > space) return [];
+    space -= lines.length;
+    return lines;
   }
+  const top = reserve(head.slice(0, space));
+  const columns = rows.length && space ? reserve([renderRow(null)]) : [];
+  const navigation = selected >= 0 && selected !== null ? reserve([footer]) : [];
+  const sections = [reserve(detail), reserve(burn), navigation].filter(group => group.length);
+  // Spend spare lines on spacing only after all workers fit.
+  let extra = space + 1 - Math.max(1, rows.length);
+  if (columns.length && extra > 0) {
+    top.push("");
+    extra--;
+  }
+  top.push(...columns);
+  const bottom = [];
+  for (const group of sections) {
+    if (extra > 0) {
+      bottom.push("");
+      extra--;
+    }
+    bottom.push(...group);
+  }
+  const count = h - top.length - bottom.length;
+  const start = Math.max(0, sel - count + 1);
+  const body = rows.slice(start, start + count).map((r, i) => renderRow(r, start + i === sel));
+  if (!rows.length) body.push(clip("No agents in this Herdr session." + (error ? " (server unreachable)" : ""), w));
+  return [...top, ...body, ...bottom].join("\n");
+}
 
-  // Final safeguard: total lines never exceed height; every line was already
-  // clipped to width before color codes were applied (clipping painted text
-  // would corrupt ANSI sequences).
-  return frag.slice(0, h).join("\n");
+export function renderScreen(options = {}) {
+  return screen(options, false);
+}
+
+export function renderGraphScreen(options = {}) {
+  return screen(options, true);
 }
