@@ -1,10 +1,14 @@
 # Worker Tracking (Herdr plugin)
 
+[![CI](https://github.com/qyzh/herdr-worker-tracking/actions/workflows/ci.yml/badge.svg)](https://github.com/qyzh/herdr-worker-tracking/actions/workflows/ci.yml)
+
 Tracks worker agents in a Herdr session. A small background daemon polls the
 live session snapshot, records each worker's status and state-transition
 history, shows what each worker is doing (activity), and collects token usage
 per worker and over time. A popup dashboard shows the live list and a token
 usage graph.
+
+![Worker Tracking dashboard](assets/dashboard.png)
 
 ## Requirements
 
@@ -13,9 +17,13 @@ usage graph.
 - Optional: `sqlite3` CLI for opencode/hermes token usage (without it those
   sources report no usage)
 
-## Install (local development)
+## Install
 
 ```sh
+# From GitHub (optional @vX.Y.Z to pin a release)
+herdr plugin install github:qyzh/herdr-worker-tracking
+
+# Or link a local checkout for development
 herdr plugin link /path/to/herdr-worker-tracking
 herdr plugin list   # confirm herdr-worker-tracking appears
 ```
@@ -137,8 +145,21 @@ interval deltas, not absolute totals.
 - `src/stop.js` — stop daemon
 - `src/open.js` — opens the dashboard popup
 
-## Tests
+## Tests and preview
 
 ```sh
 node --test tests/
+node scripts/preview.mjs preview   # HTML + PNG (PNG needs google-chrome-stable)
 ```
+
+## Known limits
+
+- Token usage appears only when the agent reports an `agent_session` ref that
+  matches a local transcript or database row; otherwise the row explains why.
+- Cost is only available from opencode; other sources show `-`.
+- History stores interval deltas, not absolute totals, capped at 240 samples
+  (about 20 minutes at the default 5 s sample interval).
+
+## License
+
+MIT
