@@ -148,7 +148,7 @@ interval deltas, not absolute totals.
 ## Tests and preview
 
 ```sh
-node --test tests/
+node --test tests/*.test.js
 node scripts/preview.mjs preview   # HTML + PNG (PNG needs google-chrome-stable)
 ```
 

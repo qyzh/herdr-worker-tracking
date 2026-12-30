@@ -23,7 +23,7 @@ jobs:
           node-version: ${{ matrix.node }}
 
       - name: Run tests
-        run: node --test tests/
+        run: node --test tests/*.test.js
 
       - name: Render preview HTML
         if: matrix.node == '20'
