@@ -1,13 +1,27 @@
 // One-shot non-interactive status: live snapshot merged with tracker state.
 // --graph renders the token usage graph; --json prints machine-readable JSON.
 import { fetchSnapshot } from "./herdr.js";
+import { livePid } from "./lock.js";
 import { herdrBin } from "./paths.js";
 import { renderScreen, renderGraphScreen } from "./render.js";
-import { readState, readUsage } from "./store.js";
+import { readDaemonStatus, readState, readUsage } from "./store.js";
 
 const args = process.argv.slice(2);
 const wantGraph = args.includes("--graph");
 const wantJson = args.includes("--json");
+
+function daemonLine() {
+  const pid = livePid();
+  if (pid === null) return "Tracker daemon is not running.";
+  const daemon = `Tracker daemon (pid ${pid})`;
+  const status = readDaemonStatus();
+  // The file of an earlier daemon says nothing about this one.
+  if (status?.pid !== pid) return `${daemon} has not reported a session yet.`;
+  if (status.error) {
+    return `${daemon} reaches no Herdr session; tried ${status.session}: ${status.error}`;
+  }
+  return `${daemon} follows ${status.session}.`;
+}
 
 async function main() {
   const records = readState();
@@ -39,6 +53,8 @@ async function main() {
     );
     return;
   }
+
+  process.stdout.write(`${daemonLine()}\n`);
 
   const usageByKey = usageDoc.byKey ?? {};
   const viewAgents = error

@@ -1,6 +1,12 @@
-import { fetchSnapshot } from "./herdr.js";
+import { fetchSnapshot, selectSession } from "./herdr.js";
 import { acquireLock, releaseLock } from "./lock.js";
-import { readState, readUsage, writeState, writeUsage } from "./store.js";
+import {
+  readState,
+  readUsage,
+  writeDaemonStatus,
+  writeState,
+  writeUsage,
+} from "./store.js";
 import { reduce, workerKey } from "./tracker.js";
 import { UsageCollector } from "./usage.js";
 
@@ -63,6 +69,15 @@ function aggregateFor(agents, collector) {
   return { usageByKey, perSession, cost: hasCost ? totalCost : null };
 }
 
+// The status file is only informative; a failed write must not stop tracking.
+function reportSession(session, error) {
+  try {
+    writeDaemonStatus(session, error);
+  } catch {
+    // ignore
+  }
+}
+
 async function main() {
   if (!acquireLock()) {
     console.log("worker tracking daemon already running; exiting");
@@ -88,7 +103,12 @@ async function main() {
 
   while (!stopping) {
     try {
-      const snapshot = await fetchSnapshot();
+      const target = await selectSession();
+      const snapshot = await fetchSnapshot(target).catch((err) => {
+        reportSession(target.label, err.message);
+        throw err;
+      });
+      reportSession(target.label, null);
       const now = Date.now();
       records = reduce(records, snapshot.agents, now);
       writeState(records);

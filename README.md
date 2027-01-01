@@ -29,6 +29,11 @@ herdr plugin list   # confirm herdr-worker-tracking appears
 ```
 
 The plugin's `[[startup]]` hook launches the tracker daemon when Herdr starts.
+One daemon serves all sessions. On every poll it follows the default session if
+that is running, else the session that launched it, else any other running one,
+so it keeps working after the launching session ends. The dashboard and
+`status` always show the session they are opened in; the first line of `status`
+says which session the daemon follows, or that it reaches none.
 
 ## Usage
 
@@ -127,13 +132,16 @@ interval deltas, not absolute totals.
   - `usage.json` — `{updatedAt, byKey, history, sessions}`: per-worker usage,
     aggregate burn history samples, and per-session baselines
   - `tracker.pid` — daemon pid file
+  - `daemon.json` — `{pid, session, error}`: session the daemon last polled
 - `herdr-plugin.toml` — manifest (startup, actions, popup pane)
 - `src/tracker.js` — pure transition reducer, sorting, elapsed formatting
 - `src/activity.js` — pure `resolveActivity(agent)`
 - `src/usage.js` — pure transcript parsers, normalizers, incremental
   `UsageCollector` (options `{homeDir, sqlite3Bin}`)
-- `src/herdr.js` — `herdr api snapshot` wrapper (`HERDR_BIN_PATH`)
-- `src/store.js` — atomic JSON state read/write (`tracker.json`, `usage.json`)
+- `src/herdr.js` — `herdr api snapshot` wrapper and the daemon's session choice
+  (`HERDR_BIN_PATH`)
+- `src/store.js` — atomic JSON state read/write (`tracker.json`, `usage.json`,
+  `daemon.json`)
 - `src/lock.js` — pid-file singleton lock
 - `src/daemon.js` — polling daemon (2000 ms; override with
   `HERDR_WORKER_TRACKING_POLL_MS`, clamped 500..60000; usage history sampled
