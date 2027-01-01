@@ -3,6 +3,8 @@ import { acquireLock, releaseLock } from "./lock.js";
 import {
   readState,
   readUsage,
+  removeLive,
+  saveAll,
   writeDaemonStatus,
   writeState,
   writeUsage,
@@ -12,11 +14,20 @@ import { UsageCollector } from "./usage.js";
 
 const DEFAULT_SAMPLE_MS = 5000;
 const HISTORY_MAX = 240;
+const DEFAULT_SAVE_MS = 300_000;
+// Without a live copy the dashboard reads usage from the saved one.
+const NO_LIVE_SAVE_MS = 60_000;
 
 function sampleMs() {
   const raw = Number.parseInt(process.env.HERDR_WORKER_TRACKING_SAMPLE_MS ?? "", 10);
   if (!Number.isFinite(raw)) return DEFAULT_SAMPLE_MS;
   return Math.max(100, raw);
+}
+
+function saveMs(live) {
+  const raw = Number.parseInt(process.env.HERDR_WORKER_TRACKING_SAVE_MS ?? "", 10);
+  const ms = Number.isFinite(raw) ? Math.max(100, raw) : DEFAULT_SAVE_MS;
+  return live ? ms : Math.min(ms, NO_LIVE_SAVE_MS);
 }
 
 function pollMs() {
@@ -84,10 +95,19 @@ async function main() {
     return;
   }
 
+  let records = readState();
+  let usageDoc = readUsage();
+
   let stopping = false;
   const shutdown = () => {
     if (stopping) return;
     stopping = true;
+    try {
+      saveAll(records, usageDoc);
+      removeLive();
+    } catch {
+      // The live copy stays and is newer, so the next start reads it.
+    }
     releaseLock();
     process.exit(0);
   };
@@ -96,10 +116,11 @@ async function main() {
 
   console.log(`worker tracking daemon started (pid ${process.pid})`);
 
-  let records = readState();
-  let usageDoc = readUsage();
   const collector = new UsageCollector();
   const interval = pollMs();
+  let live = false;
+  let unsaved = false;
+  let savedAt = -Infinity; // monotonic: a clock change must not delay a save
 
   while (!stopping) {
     try {
@@ -111,6 +132,7 @@ async function main() {
       reportSession(target.label, null);
       const now = Date.now();
       records = reduce(records, snapshot.agents, now);
+      unsaved = true;
       writeState(records);
 
       // Usage collection is best-effort; a failure must not stop tracking.
@@ -150,12 +172,21 @@ async function main() {
           sessions: sessionsBaseline,
           lastSampleAt,
         };
-        writeUsage(usageDoc);
+        live = writeUsage(usageDoc);
       } catch {
         // ignore usage errors
       }
     } catch {
       // Keep last known state; retry on next tick. Do not prune or wipe.
+    }
+    if (unsaved && performance.now() - savedAt >= saveMs(live)) {
+      savedAt = performance.now();
+      try {
+        saveAll(records, usageDoc);
+        unsaved = false;
+      } catch {
+        // retry after the next interval
+      }
     }
     if (stopping) break;
     await sleep(interval);

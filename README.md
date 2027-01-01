@@ -133,6 +133,19 @@ interval deltas, not absolute totals.
     aggregate burn history samples, and per-session baselines
   - `tracker.pid` — daemon pid file
   - `daemon.json` — `{pid, session, error}`: session the daemon last polled
+- Live directory: `$XDG_RUNTIME_DIR/herdr-worker-tracking/<hash of the state
+  directory>`, used only when `XDG_RUNTIME_DIR` is a tmpfs owned by the user.
+  To spare the disk, the daemon writes the three JSON files here on every poll.
+  It saves `tracker.json` and `usage.json` to the state directory at startup,
+  every 5 minutes (override with `HERDR_WORKER_TRACKING_SAVE_MS`) and when it
+  is stopped, then removes the live directory. A crash followed by a reboot can
+  lose up to 5 minutes of history.
+- Without a live directory (macOS, for example) the daemon writes only to the
+  state directory: `tracker.json` and `daemon.json` when a worker or the session
+  changes, and `usage.json` once a minute, so token counts in the dashboard can
+  be a minute old.
+- The dashboard and `status` read the newer copy of each file, so they also work
+  while the daemon is stopped.
 - `herdr-plugin.toml` — manifest (startup, actions, popup pane)
 - `src/tracker.js` — pure transition reducer, sorting, elapsed formatting
 - `src/activity.js` — pure `resolveActivity(agent)`
@@ -140,8 +153,8 @@ interval deltas, not absolute totals.
   `UsageCollector` (options `{homeDir, sqlite3Bin}`)
 - `src/herdr.js` — `herdr api snapshot` wrapper and the daemon's session choice
   (`HERDR_BIN_PATH`)
-- `src/store.js` — atomic JSON state read/write (`tracker.json`, `usage.json`,
-  `daemon.json`)
+- `src/paths.js` — state and live directories
+- `src/store.js` — atomic JSON read/write of the live and saved copies
 - `src/lock.js` — pid-file singleton lock
 - `src/daemon.js` — polling daemon (2000 ms; override with
   `HERDR_WORKER_TRACKING_POLL_MS`, clamped 500..60000; usage history sampled
