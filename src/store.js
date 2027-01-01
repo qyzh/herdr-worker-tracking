@@ -19,13 +19,32 @@ export function readState() {
   }
 }
 
-export function writeState(records) {
-  const dir = pluginStateDir();
-  fs.mkdirSync(dir, { recursive: true });
-  const target = stateFile();
+function writeJson(target, value) {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(records ?? {}, null, 2));
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2));
   fs.renameSync(tmp, target);
+}
+
+export function writeState(records) {
+  writeJson(stateFile(), records ?? {});
+}
+
+function daemonStatusFile() {
+  return path.join(pluginStateDir(), "daemon.json");
+}
+
+/** Last poll result of the daemon: `{pid, session, error}`, or null. */
+export function readDaemonStatus() {
+  try {
+    return JSON.parse(fs.readFileSync(daemonStatusFile(), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+export function writeDaemonStatus(session, error) {
+  writeJson(daemonStatusFile(), { pid: process.pid, session, error });
 }
 
 function emptyUsageDoc() {
@@ -61,16 +80,10 @@ export function readUsage() {
 }
 
 export function writeUsage(doc) {
-  const dir = pluginStateDir();
-  fs.mkdirSync(dir, { recursive: true });
-  const target = usageFile();
-  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-  const payload = {
+  writeJson(usageFile(), {
     updatedAt: doc?.updatedAt ?? 0,
     byKey: doc?.byKey ?? {},
     history: Array.isArray(doc?.history) ? doc.history : [],
     sessions: doc?.sessions ?? {},
-  };
-  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2));
-  fs.renameSync(tmp, target);
+  });
 }
